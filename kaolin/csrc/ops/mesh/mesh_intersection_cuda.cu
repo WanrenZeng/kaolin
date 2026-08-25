@@ -116,22 +116,30 @@ void unbatched_mesh_intersection_cuda_kernel(
   __shared__ scalar_t buf_2[shm_batch_size * 3];
   __shared__ scalar_t buf_3[shm_batch_size * 3];
   
-  for (int k2 = 0; k2 < m; k2 += shm_batch_size){
+  const int j = threadIdx.x + blockIdx.x * blockDim.x;
+  vec3_t q1 = make_vec3(
+      static_cast<scalar_t>(0.), static_cast<scalar_t>(0.), static_cast<scalar_t>(0.));
+  vec3_t q2 = q1;
+  if (j < n) {
+    q1 = make_vec3(points[j * 3 + 0], points[j * 3 + 1], points[j * 3 + 2]);
+    // Distance point outside the mesh, at +10. on x-axis
+    // the mesh is normalized so it's always gonna be outside the mesh)
+    q2 = make_vec3(points[j * 3 + 0] + static_cast<scalar_t>(10.),
+                   points[j * 3 + 1], points[j * 3 + 2]);
+  }
+  vec2_t& q1_2d = *reinterpret_cast<vec2_t*>(&q1.y);
+  bool parity = false;
+
+  for (int k2 = 0; k2 < m; k2 += shm_batch_size) {
     int end_k = min(m, k2 + shm_batch_size) - k2;
-    for (int j = threadIdx.x; j < end_k * 3; j += blockDim.x) {
-      buf_1[j] = verts_1[k2 * 3 + j];
-      buf_2[j] = verts_2[k2 * 3 + j];
-      buf_3[j] = verts_3[k2 * 3 + j];
+    for (int k = threadIdx.x; k < end_k * 3; k += blockDim.x) {
+      buf_1[k] = verts_1[k2 * 3 + k];
+      buf_2[k] = verts_2[k2 * 3 + k];
+      buf_3[k] = verts_3[k2 * 3 + k];
     }
     __syncthreads();
-    for (int j = threadIdx.x + blockIdx.x * blockDim.x;
-         j < n; j += blockDim.x * gridDim.x) { // for points in a batch 
-      vec3_t q1 = make_vec3(points[j * 3 + 0], points[j * 3 + 1], points[j * 3 + 2]);
-      // Distance point outside the mesh, at +10. on x-axis
-      // the mesh is normalized so it's always gonna be outside the mesh)
-      vec3_t q2 = make_vec3(points[j * 3 + 0] + static_cast<scalar_t>(10.),
-                            points[j * 3 + 1], points[j * 3 + 2]);
 
+    if (j < n) {
       for (int k = 0; k < end_k; k++) {
         vec3_t p1 = make_vec3(buf_1[k * 3 + 0], buf_1[k * 3 + 1], buf_1[k * 3 + 2]);
         vec3_t p2 = make_vec3(buf_2[k * 3 + 0], buf_2[k * 3 + 1], buf_2[k * 3 + 2]);
@@ -143,7 +151,6 @@ void unbatched_mesh_intersection_cuda_kernel(
         const bool cond_2 = signed_volume(q2, p1, p2, p3) > 0.;
         // Is the face between the two points?
         if (cond_1 != cond_2){
-          vec2_t& q1_2d = *reinterpret_cast<vec2_t*>(&q1.y);
           vec2_t& p1_2d = *reinterpret_cast<vec2_t*>(&p1.y);
           vec2_t& p2_2d = *reinterpret_cast<vec2_t*>(&p2.y);
           vec2_t& p3_2d = *reinterpret_cast<vec2_t*>(&p3.y);
@@ -205,17 +212,18 @@ void unbatched_mesh_intersection_cuda_kernel(
                 is_valid = false;
               }
               if (is_valid) {
-                //printf("    - is_valid\n");
-                atomicAdd(&result[j], 1.);
+                parity = !parity;
               }
             }
           }
         }   
-      }   
+      }
     }
     __syncthreads();
   }
-    
+  if (j < n) {
+    result[j] = static_cast<scalar_t>(parity);
+  }
 }
 
 void unbatched_mesh_intersection_cuda_impl(
@@ -233,19 +241,21 @@ void unbatched_mesh_intersection_cuda_impl(
       const at::cuda::OptionalCUDAGuard device_guard(at::device_of(points));
       auto stream = at::cuda::getCurrentCUDAStream();
 
-      const int num_threads = 512;
-      const int num_blocks = (num_faces + num_threads - 1) / num_threads;
+      constexpr int num_threads = 256;
+      const int num_blocks = (num_points + num_threads - 1) / num_threads;
       
-      unbatched_mesh_intersection_cuda_kernel<shm_batch_size><<<num_blocks, num_threads, 0, stream>>>(
-          num_points,
-          points.data_ptr<scalar_t>(),
-          num_faces,
-          verts_1.data_ptr<scalar_t>(),
-          verts_2.data_ptr<scalar_t>(),
-          verts_3.data_ptr<scalar_t>(),
-          result.data_ptr<scalar_t>()
-      );
-      AT_CUDA_CHECK(cudaGetLastError());
+      if (num_blocks > 0 && num_faces > 0) {
+        unbatched_mesh_intersection_cuda_kernel<shm_batch_size><<<num_blocks, num_threads, 0, stream>>>(
+            num_points,
+            points.data_ptr<scalar_t>(),
+            num_faces,
+            verts_1.data_ptr<scalar_t>(),
+            verts_2.data_ptr<scalar_t>(),
+            verts_3.data_ptr<scalar_t>(),
+            result.data_ptr<scalar_t>()
+        );
+        AT_CUDA_CHECK(cudaGetLastError());
+      }
   });
   return;
 }
