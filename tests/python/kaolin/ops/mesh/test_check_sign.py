@@ -183,3 +183,25 @@ class TestCheckSign:
         output = mesh.check_sign(verts, faces, points)
         assert(torch.equal(output, expected))
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
+@pytest.mark.parametrize('dtype', [torch.float, torch.double])
+@pytest.mark.parametrize('num_points', [1, 17, 513])
+def test_cuda_check_sign_randomized_batches(dtype, num_points):
+    verts = torch.tensor(
+        [[-1., -1., -1.], [-1., -1., 1.], [-1., 1., -1.], [-1., 1., 1.],
+         [1., -1., -1.], [1., -1., 1.], [1., 1., -1.], [1., 1., 1.]],
+        device='cuda', dtype=dtype)
+    faces = torch.tensor(
+        [[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5],
+         [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],
+         [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]],
+        device='cuda', dtype=torch.long)
+    faces = torch.cat((faces, torch.zeros((513, 3), device='cuda', dtype=torch.long)))
+    generator = torch.Generator(device='cuda').manual_seed(1234)
+    points = torch.rand((num_points, 3), device='cuda', dtype=dtype, generator=generator) * 3 - 1.5
+    expected = torch.all(torch.abs(points) < 1, dim=-1)
+
+    output = mesh.check_sign(verts.expand(2, -1, -1), faces, points.expand(2, -1, -1))
+
+    assert torch.equal(output, expected.expand(2, -1))
